@@ -261,11 +261,9 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
 
-    // Run the menu logic frame first: it consumes shortcut input and only starts an ImGui frame when the overlay
-    // actually needs one. Everything below is GPU work for a frame nobody is going to see, so bail out early.
-    if (!MenuOverlayBase::RenderMenu())
-        return;
-
+    // The backend has to be initialized before RenderMenu: RenderMenu starts the ImGui frame, and NewFrame locks
+    // the font atlas when ImGuiBackendFlags_RendererHasTextures is not set yet. A locked atlas cannot bake the
+    // default font and PushDefaultFont crashes in UpdateCurrentFontSize.
     if (io.BackendRendererUserData == nullptr)
     {
         if (pSwapChain->GetDevice(IID_PPV_ARGS(&g_pd3dDevice)) == S_OK)
@@ -284,8 +282,12 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
 
         if (ImGui::GetCurrentContext() && g_pd3dRenderTarget)
         {
-            // ImGui_ImplWin32_NewFrame already ran inside the menu frame
             ImGui_ImplDX11_NewFrame();
+
+            // Run the menu logic frame: it consumes shortcut input and only starts an ImGui frame when the overlay
+            // actually needs one. Everything below is GPU work for a frame nobody is going to see, so bail out early.
+            if (!MenuOverlayBase::RenderMenu())
+                return;
 
             ID3D11Texture2D* backBuffer = nullptr;
             pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
