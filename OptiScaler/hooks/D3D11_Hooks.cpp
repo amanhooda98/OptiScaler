@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "D3D11_Hooks.h"
 
+#include <atomic>
+
 #include <Util.h>
 #include <Config.h>
 
@@ -25,16 +27,22 @@ bool _skipDx11Create = false;
 // DirectX
 using PFN_CreateSamplerState = rewrite_signature<decltype(&ID3D11Device::CreateSamplerState)>::type;
 
+using PFN_CreateTexture2D = rewrite_signature<decltype(&ID3D11Device::CreateTexture2D)>::type;
+
 using PFN_Release = rewrite_signature<decltype(&IUnknown::Release)>::type;
 
 static PFN_D3D11_CREATE_DEVICE o_D3D11CreateDevice = nullptr;
 static PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN o_D3D11CreateDeviceAndSwapChain = nullptr;
 static PFN_CreateSamplerState o_CreateSamplerState = nullptr;
+static PFN_CreateTexture2D o_CreateTexture2D = nullptr;
 static PFN_D3D11ON12_CREATE_DEVICE o_D3D11On12CreateDevice = nullptr;
 static PFN_Release o_D3D11DeviceRelease = nullptr;
 
 static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC* pSamplerDesc,
                                     ID3D11SamplerState** ppSamplerState);
+
+static HRESULT hkCreateTexture2D(ID3D11Device* This, const D3D11_TEXTURE2D_DESC* pDesc,
+                                 const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture2D** ppTexture);
 
 VALIDATE_HOOK(hkD3D11DeviceRelease, PFN_Release)
 static ULONG hkD3D11DeviceRelease(IUnknown* device)
@@ -103,6 +111,7 @@ static void HookToDeviceLocal(ID3D11Device* InDevice)
 
     o_D3D11DeviceRelease = (PFN_Release) pVTable[2];
     o_CreateSamplerState = (PFN_CreateSamplerState) pVTable[23];
+    o_CreateTexture2D = (PFN_CreateTexture2D) pVTable[5];
 
     // Apply the detour
     if (o_CreateSamplerState != nullptr || o_D3D11DeviceRelease != nullptr)
@@ -116,12 +125,16 @@ static void HookToDeviceLocal(ID3D11Device* InDevice)
         if (o_CreateSamplerState != nullptr)
             DetourAttach(&(PVOID&) o_CreateSamplerState, hkCreateSamplerState);
 
+        if (o_CreateTexture2D != nullptr)
+            DetourAttach(&(PVOID&) o_CreateTexture2D, hkCreateTexture2D);
+
         auto detourResult = DetourTransactionCommit();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook ID3D11Device: {:X}", detourResult);
             o_CreateSamplerState = nullptr;
             o_D3D11DeviceRelease = nullptr;
+            o_CreateTexture2D = nullptr;
         }
     }
 }
@@ -466,6 +479,14 @@ static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC
     if (pSamplerDesc == nullptr || This == nullptr)
         return E_INVALIDARG;
 
+    // Hot path: DCS creates ~1.5 samplers per frame. Only take the copy-and-rebuild route when an override that
+    // actually changes the descriptor is configured; otherwise hand the original through untouched.
+    const auto config = Config::Instance();
+
+    if (!config->AnisotropyOverride.has_value() && !config->MipmapBiasOverride.has_value() &&
+        !config->MipmapBiasOverrideAll.value_or_default())
+        return o_CreateSamplerState(This, pSamplerDesc, ppSamplerState);
+
     LOG_FUNC();
 
     D3D11_SAMPLER_DESC newDesc {};
@@ -523,6 +544,178 @@ static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC
     }
 
     return o_CreateSamplerState(This, &newDesc, ppSamplerState);
+}
+
+// The Dx11 -> Dx12 layer has to copy a game texture into an OptiScaler owned shared texture whenever the game did not
+// create that texture as shareable, and it has to do so for colour, motion vectors and depth on every single frame.
+// Tagging the likely upscaler inputs with D3D11_RESOURCE_MISC_SHARED_NTHANDLE at creation lets the Dx12 device open
+// the game's own allocation instead (Dx11WithDx12::CopyTextureFrom11To12 takes its "source is already shared" path),
+// which removes those per-frame full resolution copies.
+static bool IsTypelessFormatForSharing(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Published by the Dx11wDx12 feature once it knows its sizes. Zero means "not known yet", and the broad size
+// heuristic is kept until then so startup allocations are never silently skipped.
+static std::atomic<uint32_t> sharedScopeRenderWidth { 0 };
+static std::atomic<uint32_t> sharedScopeRenderHeight { 0 };
+static std::atomic<uint32_t> sharedScopeDisplayWidth { 0 };
+static std::atomic<uint32_t> sharedScopeDisplayHeight { 0 };
+
+void D3D11Hooks::SetUpscalerTextureSizes(uint32_t renderWidth, uint32_t renderHeight, uint32_t displayWidth,
+                                         uint32_t displayHeight)
+{
+    sharedScopeRenderWidth.store(renderWidth, std::memory_order_relaxed);
+    sharedScopeRenderHeight.store(renderHeight, std::memory_order_relaxed);
+    sharedScopeDisplayWidth.store(displayWidth, std::memory_order_relaxed);
+    sharedScopeDisplayHeight.store(displayHeight, std::memory_order_relaxed);
+}
+
+static bool IsShareableUpscalerInput(const D3D11_TEXTURE2D_DESC& desc)
+{
+    if (desc.Usage != D3D11_USAGE_DEFAULT)
+    {
+        return false;
+    }
+    if (desc.CPUAccessFlags != 0)
+    {
+        return false;
+    }
+
+    // Upscaler inputs are single 2D slices, anything that already carries misc flags keeps its own semantics
+    if (desc.MipLevels != 1)
+    {
+        return false;
+    }
+    if (desc.ArraySize != 1)
+    {
+        return false;
+    }
+    if (desc.SampleDesc.Count != 1)
+    {
+        return false;
+    }
+    if (desc.MiscFlags != 0)
+    {
+        return false;
+    }
+
+    if (desc.Width < 256 || desc.Height < 256)
+    {
+        return false;
+    }
+
+    // Optional scope: only tag the buffers the upscaler can actually read or write. Colour, motion vectors and
+    // depth are at the render size, half-rate motion vectors at half of it, and the output at the display size.
+    if (Config::Instance()->LimitSharedTexturesToUpscalerSize.value_or_default())
+    {
+        const auto renderWidth = sharedScopeRenderWidth.load(std::memory_order_relaxed);
+        const auto renderHeight = sharedScopeRenderHeight.load(std::memory_order_relaxed);
+        const auto displayWidth = sharedScopeDisplayWidth.load(std::memory_order_relaxed);
+        const auto displayHeight = sharedScopeDisplayHeight.load(std::memory_order_relaxed);
+
+        if (renderWidth != 0 && renderHeight != 0)
+        {
+            const bool atRenderSize = desc.Width == renderWidth && desc.Height == renderHeight;
+            const bool atDisplaySize = desc.Width == displayWidth && desc.Height == displayHeight;
+            const bool atHalfRenderSize = desc.Width * 2 == renderWidth && desc.Height * 2 == renderHeight;
+
+            if (!atRenderSize && !atDisplaySize && !atHalfRenderSize)
+            {
+                return false;
+            }
+        }
+    }
+
+    const UINT allowedBind =
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS;
+
+    if (desc.BindFlags == 0 || (desc.BindFlags & ~allowedBind) != 0)
+    {
+        return false;
+    }
+
+    // D3D11 only shares depth buffers that are typeless
+    if ((desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0 && !IsTypelessFormatForSharing(desc.Format))
+    {
+        return false;
+    }
+
+    switch (desc.Format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+VALIDATE_HOOK(hkCreateTexture2D, PFN_CreateTexture2D)
+static HRESULT hkCreateTexture2D(ID3D11Device* This, const D3D11_TEXTURE2D_DESC* pDesc,
+                                 const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture2D** ppTexture)
+{
+    if (pDesc == nullptr || This == nullptr || o_CreateTexture2D == nullptr)
+        return E_INVALIDARG;
+
+    const bool shareRequested = Config::Instance()->ShareGameTextures.value_or_default();
+    const bool shareable = shareRequested && IsShareableUpscalerInput(*pDesc);
+
+    if (!shareable)
+        return o_CreateTexture2D(This, pDesc, pInitialData, ppTexture);
+
+    // Prefer NT handles (fast Dx12 open/no conversion). If the driver rejects them for this format (common on
+    // older GPUs), retry with a plain legacy shared handle so the game texture still arrives already shared.
+    D3D11_TEXTURE2D_DESC sharedDesc = *pDesc;
+    sharedDesc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+    if (auto result = o_CreateTexture2D(This, &sharedDesc, pInitialData, ppTexture); SUCCEEDED(result))
+        return result;
+
+    if (ppTexture != nullptr)
+        *ppTexture = nullptr;
+
+    D3D11_TEXTURE2D_DESC legacyDesc = *pDesc;
+    legacyDesc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+    if (auto result = o_CreateTexture2D(This, &legacyDesc, pInitialData, ppTexture); SUCCEEDED(result))
+        return result;
+
+    // Neither shared variant was accepted; recreate exactly what the game asked for so rendering still works.
+    if (ppTexture != nullptr)
+        *ppTexture = nullptr;
+
+    return o_CreateTexture2D(This, pDesc, pInitialData, ppTexture);
 }
 
 void D3D11Hooks::HookToDevice(ID3D11Device* InDevice) { HookToDeviceLocal(InDevice); }
@@ -590,6 +783,9 @@ void D3D11Hooks::Unhook()
     if (o_CreateSamplerState != nullptr)
         DetourDetach(&(PVOID&) o_CreateSamplerState, hkCreateSamplerState);
 
+    if (o_CreateTexture2D != nullptr)
+        DetourDetach(&(PVOID&) o_CreateTexture2D, hkCreateTexture2D);
+
     auto detourResult = DetourTransactionCommit();
     if (detourResult != NO_ERROR)
     {
@@ -600,6 +796,7 @@ void D3D11Hooks::Unhook()
         o_D3D11CreateDevice = nullptr;
         o_CreateSamplerState = nullptr;
         o_D3D11DeviceRelease = nullptr;
+        o_CreateTexture2D = nullptr;
         o_D3D11On12CreateDevice = nullptr;
         o_D3D11CreateDeviceAndSwapChain = nullptr;
     }

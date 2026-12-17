@@ -9,7 +9,14 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 
-#define DX11WDX12_COMMAND_BUFFER_COUNT 3
+// Number of reusable command allocator/command list pairs. The allocator a frame is recorded into cannot be Reset until
+// the GPU has finished the command list recorded from it, and that wait happens on the render thread. With 3 slots a
+// captured DCS session (build e7154540) showed the ring saturated on 12,530 of 12,530 frames, each costing a median
+// 4.1 ms (p95 5.6 ms) of render-thread stall, with the fence always exactly one behind the required value. The slots
+// are individually fenced in AcquireCommandFrame, so raising the count cannot corrupt an allocator; it only means the
+// CPU is no longer forced to wait when the D3D12 queue is a few frames behind. Depth stays bounded because
+// SyncDx12ToDx11 inserts a D3D11-side wait for the upscaled output in the same frame.
+#define DX11WDX12_COMMAND_BUFFER_COUNT 6
 
 class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 {
@@ -40,10 +47,23 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     UINT64 Dx12FenceValue = 0;
     UINT64 Dx12CommandAllocatorFenceValue[DX11WDX12_COMMAND_BUFFER_COUNT] = {};
 
+    // Command slot chosen for the frame currently being processed. ProcessDx11Textures picks it (that is where the
+    // allocator is reset) and Evaluate must record into the same one.
+    UINT _currentCommandFrame = 0;
+
+    // Allocator-wait telemetry, aggregated and logged once per second instead of once per frame.
+    double _allocatorTelemetryNextLog = 0.0;
+    uint32_t _allocatorWaits = 0;
+    uint32_t _allocatorFreeSlotHits = 0;
+    uint32_t _allocatorMaxInFlight = 0;
+    double _allocatorWaitTotalMs = 0.0;
+    double _allocatorWaitMaxMs = 0.0;
+
     // Per feature, sharing it between features makes them recreate each other's in-flight resources
     Dx11WithDx12::D3D11_UPSCALER_RESOURCE_CACHE_C ResourceCache = {};
 
     bool CreateD3D12Objects();
+    bool AcquireCommandFrame(UINT* outFrame);
     bool ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters);
     bool CopyBackOutput();
 

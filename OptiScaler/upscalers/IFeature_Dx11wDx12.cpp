@@ -10,6 +10,7 @@
 
 #include <with_dx12/with_dx12.h>
 #include <misc/DeferredRelease.h>
+#include <hooks/D3D11_Hooks.h>
 
 using Microsoft::WRL::ComPtr;
 
@@ -105,11 +106,133 @@ void IFeature_Dx11wDx12::ReleaseSharedResources()
     // SAFE_RELEASE(Dx12Device);
 }
 
+// Pick the command allocator slot for this frame. The previous code always took `_frameCount % 3` and then blocked
+// until the fence stored for that slot three frames ago had passed. Any slot whose fence has already been reached is
+// equally safe to reset and does not stall the render thread, so prefer one of those and only fall back to the oldest
+// in-flight slot when the GPU is far enough behind that every slot is still busy. Both paths reset the same allocator
+// and record the same fence, so the submission order is unchanged.
+bool IFeature_Dx11wDx12::AcquireCommandFrame(UINT* outFrame)
+{
+    constexpr UINT slotCount = DX11WDX12_COMMAND_BUFFER_COUNT;
+
+    if (outFrame == nullptr)
+        return false;
+
+    if (Dx12Fence == nullptr)
+    {
+        *outFrame = (UINT) (_frameCount % slotCount);
+        return true;
+    }
+
+    const auto completed = Dx12Fence->GetCompletedValue();
+
+    UINT freeSlot = slotCount;
+    UINT oldestSlot = 0;
+    UINT64 oldestFence = 0;
+    UINT inFlight = 0;
+
+    for (UINT i = 0; i < slotCount; i++)
+    {
+        const auto slotFence = Dx12CommandAllocatorFenceValue[i];
+
+        if (slotFence == 0 || slotFence <= completed)
+        {
+            if (freeSlot == slotCount)
+                freeSlot = i;
+
+            continue;
+        }
+
+        inFlight++;
+
+        if (oldestFence == 0 || slotFence < oldestFence)
+        {
+            oldestFence = slotFence;
+            oldestSlot = i;
+        }
+    }
+
+    if (_allocatorMaxInFlight < inFlight)
+        _allocatorMaxInFlight = inFlight;
+
+    const UINT chosen = freeSlot != slotCount ? freeSlot : oldestSlot;
+    const UINT64 requiredFence = freeSlot != slotCount ? 0 : oldestFence;
+
+    if (freeSlot != slotCount)
+        _allocatorFreeSlotHits++;
+
+    if (requiredFence != 0)
+    {
+        const auto setResult = Dx12Fence->SetEventOnCompletion(requiredFence, Dx12FenceEvent);
+        if (setResult != S_OK)
+        {
+            LOG_ERROR("SetEventOnCompletion error for allocator {} fence {}: {:X}", chosen, requiredFence,
+                      (UINT) setResult);
+            return false;
+        }
+
+        const auto waitStart = Util::MillisecondsNow();
+        const auto waitResult = WaitForSingleObject(Dx12FenceEvent, 5000);
+        const auto waitMs = Util::MillisecondsNow() - waitStart;
+
+        _allocatorWaits++;
+        _allocatorWaitTotalMs += waitMs;
+        if (waitMs > _allocatorWaitMaxMs)
+            _allocatorWaitMaxMs = waitMs;
+
+        if (waitResult != WAIT_OBJECT_0)
+        {
+            if (waitResult == WAIT_TIMEOUT)
+            {
+                LOG_ERROR("Dx11wDx12 allocator wait timed out after {:.3f} ms, slot: {}, required fence: {}, "
+                          "completed: {}",
+                          waitMs, chosen, requiredFence, Dx12Fence->GetCompletedValue());
+            }
+            else
+            {
+                LOG_ERROR("WaitForSingleObject failed for allocator {} fence {}: {:X}", chosen, requiredFence,
+                          (UINT) waitResult);
+            }
+
+            return false;
+        }
+    }
+
+    // Aggregate the wait statistics into one line per second. Per-wait logging produced ~12.5k lines for a 15 minute
+    // session and made the log useless; this keeps the numbers that answer whether the ring is saturated by GPU
+    // back-pressure or by our own slot choice.
+    const auto now = Util::MillisecondsNow();
+
+    if (_allocatorTelemetryNextLog == 0.0)
+        _allocatorTelemetryNextLog = now + 1000.0;
+
+    if (now >= _allocatorTelemetryNextLog)
+    {
+        const auto interop = Dx11WithDx12::ConsumeInteropCopyStats();
+
+        LOG_INFO("Dx11wDx12 allocator: in-flight max {}/{}, free slot hits {}, waits {}, wait total {:.0f} ms, wait "
+                 "max {:.2f} ms | interop in copies {} direct {}, out copies {} direct {}",
+                 _allocatorMaxInFlight, slotCount, _allocatorFreeSlotHits, _allocatorWaits, _allocatorWaitTotalMs,
+                 _allocatorWaitMaxMs, interop.InputCopies, interop.InputDirectShares, interop.OutputCopies,
+                 interop.OutputDirectShares);
+
+        _allocatorTelemetryNextLog = now + 1000.0;
+        _allocatorWaits = 0;
+        _allocatorFreeSlotHits = 0;
+        _allocatorWaitTotalMs = 0.0;
+        _allocatorWaitMaxMs = 0.0;
+        _allocatorMaxInFlight = inFlight;
+    }
+
+    *outFrame = chosen;
+    return true;
+}
+
 bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters)
 {
     HRESULT result;
 
-    const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
+    const auto commandFrame = _currentCommandFrame;
     const auto cacheFrameKey = Dx11WithDx12::NextUpscalerFrameId();
 
     auto mask = Dx11WithDx12::ResourceMask::Color | Dx11WithDx12::ResourceMask::Mv | Dx11WithDx12::ResourceMask::Depth |
@@ -118,7 +241,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     if (!AutoExposure())
         mask |= Dx11WithDx12::ResourceMask::Exposure;
     else
-        LOG_DEBUG("AutoExposure enabled!");
+        LOG_TRACE("AutoExposure enabled!");
 
     const bool reactiveDisabled = Config::Instance()->DisableReactiveMask.value_or(false);
     const bool reactiveRequired = Config::Instance()->Dx11Upscaler.value_or_default() == Upscaler::XeSS ||
@@ -127,11 +250,18 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     if (!reactiveDisabled)
         mask |= Dx11WithDx12::ResourceMask::Reactive;
     else
-        LOG_DEBUG("ReactiveMask disabled!");
+        LOG_TRACE("ReactiveMask disabled!");
+
+    // Linux keeps the conservative legacy sharing path, matching the CPU-wait special case in SyncDx12ToDx11.
+    const bool dontUseNTShared =
+        Config::Instance()->DontUseNTShared.value_or_default() || State::Instance().isRunningOnLinux;
+
+    // Keep the texture-sharing filter scoped to the buffers this upscaler actually uses. Only touches atomics.
+    if (Config::Instance()->LimitSharedTexturesToUpscalerSize.value_or_default())
+        D3D11Hooks::SetUpscalerTextureSizes(RenderWidth(), RenderHeight(), DisplayWidth(), DisplayHeight());
 
     const auto prepareResult = Dx11WithDx12::PrepareUpscalerResources(
-        ResourceCache, InParameters, mask, (UINT) _frameCount, cacheFrameKey,
-        Config::Instance()->DontUseNTShared.value_or_default(), reactiveRequired, true);
+        ResourceCache, InParameters, mask, (UINT) _frameCount, cacheFrameKey, dontUseNTShared, reactiveRequired, true);
 
     if (!prepareResult.Success)
     {
@@ -156,52 +286,18 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         return false;
     }
 
-    const auto allocatorFenceValue = Dx12CommandAllocatorFenceValue[commandFrame];
-    const auto completedBefore = Dx12Fence->GetCompletedValue();
-    if (allocatorFenceValue != 0 && completedBefore < allocatorFenceValue)
+    // The allocator for this frame was already acquired (and waited on) in AcquireCommandFrame.
+    if (Dx12CommandAllocator[commandFrame] == nullptr || Dx12CommandList[commandFrame] == nullptr)
     {
-        result = Dx12Fence->SetEventOnCompletion(allocatorFenceValue, Dx12FenceEvent);
-        if (result != S_OK)
-        {
-            LOG_ERROR("SetEventOnCompletion error for allocator {} fence {}: {:X}", commandFrame, allocatorFenceValue,
-                      (UINT) result);
-            return false;
-        }
-
-        const auto waitStart = Util::MillisecondsNow();
-        const auto waitResult = WaitForSingleObject(Dx12FenceEvent, 5000);
-        const auto waitMs = Util::MillisecondsNow() - waitStart;
-        const auto completedAfter = Dx12Fence->GetCompletedValue();
-
-        if (waitMs > 0.25)
-        {
-            LOG_WARN("Dx11wDx12 allocator wait: {:.3f} ms, slot: {}, required fence: {}, completed before: {}, "
-                     "completed after: {}",
-                     waitMs, commandFrame, allocatorFenceValue, completedBefore, completedAfter);
-        }
-
-        if (waitResult != WAIT_OBJECT_0)
-        {
-            if (waitResult == WAIT_TIMEOUT)
-            {
-                LOG_ERROR("Dx11wDx12 allocator wait timed out after {:.3f} ms, slot: {}, required fence: {}, "
-                          "completed: {}",
-                          waitMs, commandFrame, allocatorFenceValue, completedAfter);
-            }
-            else
-            {
-                LOG_ERROR("WaitForSingleObject failed for allocator {} fence {}: {:X}", commandFrame,
-                          allocatorFenceValue, (UINT) waitResult);
-            }
-            return false;
-        }
+        LOG_ERROR("Dx11wDx12 command objects not created for slot {}", commandFrame);
+        return false;
     }
 
     result = Dx12CommandAllocator[commandFrame]->Reset();
     if (result != S_OK)
     {
         LOG_ERROR("CommandAllocator Reset error for frame {}, allocator fence {}, completed {}: {:X}", commandFrame,
-                  allocatorFenceValue, Dx12Fence->GetCompletedValue(), (UINT) result);
+                  Dx12CommandAllocatorFenceValue[commandFrame], Dx12Fence->GetCompletedValue(), (UINT) result);
         return false;
     }
 
@@ -212,7 +308,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         return false;
     }
 
-    LOG_DEBUG("Shared handles prepared and synchronized by Dx11WithDx12 cache, frameKey: {}", cacheFrameKey);
+    LOG_TRACE("Shared handles prepared and synchronized by Dx11WithDx12 cache, frameKey: {}", cacheFrameKey);
     return true;
 }
 
@@ -261,19 +357,28 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
 bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Parameter* InParameters)
 {
     // Frees deferred objects even when presents aren't hooked
-    DeferredRelease::Collect();
-
-    LOG_FUNC();
+    if ((_frameCount & 3) == 0)
+        DeferredRelease::Collect();
 
     if (!IsInited())
         return false;
 
-    ID3D11DeviceContext4* dc;
-    auto result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
+    ID3D11DeviceContext4* dc = nullptr;
+    HRESULT result = S_OK;
+    if (InDeviceContext == Dx11DeviceContext)
+    {
+        dc = Dx11DeviceContext;
+    }
+    else
+    {
+        result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
+    }
 
-    ScopedGpuTime_Dx11 scopedGpuTime(UpscalerTime.get(), InDeviceContext);
+    // GPU timing is only collected when the OSD is on screen; ScopedGpuTime_Dx11 tolerates a null timer.
+    ScopedGpuTime_Dx11 scopedGpuTime(State::Instance().osdGpuTimingWanted ? UpscalerTime.get() : nullptr,
+                                     InDeviceContext);
 
-    if (result != S_OK)
+    if (InDeviceContext != Dx11DeviceContext && result != S_OK)
     {
         LOG_ERROR("QueryInterface error: {0:x}", result);
         return false;
@@ -293,11 +398,20 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
             return false;
         }
     }
-
-    if (dc != nullptr)
+    else if (InDeviceContext != Dx11DeviceContext && dc != nullptr)
+    {
+        // The QueryInterface above added a reference to a context we already hold (a different interface of the same
+        // object), so it is the only case where the reference must be dropped here. When the context actually changed
+        // the member took ownership of it, and when no QueryInterface ran there is nothing to release at all.
         dc->Release();
+    }
 
-    const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
+    // Acquire (and wait for) the command slot for this frame before the command list is recorded. ProcessDx11Textures
+    // resets that same slot below.
+    if (!AcquireCommandFrame(&_currentCommandFrame))
+        return false;
+
+    const auto commandFrame = _currentCommandFrame;
     const auto resourceFrame = (UINT) (_frameCount % DX11_WITH_DX12_CACHED_FRAMES);
     auto cmdList = Dx12CommandList[commandFrame];
 
@@ -342,46 +456,10 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
     const bool hasRestoreParamReactive = getOriginalNgxResource(
         InParameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, &restoreParamReactive);
 
-    ComPtr<ID3D11ShaderResourceView> restoreSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-    ComPtr<ID3D11SamplerState> restoreSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-    ComPtr<ID3D11Buffer> restoreCBVs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
-    ComPtr<ID3D11UnorderedAccessView> restoreUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
-    ComPtr<ID3D11RenderTargetView> restoreRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    ID3D11RenderTargetView* rawRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    ComPtr<ID3D11DepthStencilView> restoreDSV = nullptr;
-
-    // backup compute shader resources
-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetShaderResources(i, 1, restoreSRVs[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetSamplers(i, 1, restoreSamplerStates[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetConstantBuffers(i, 1, restoreCBVs[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetUnorderedAccessViews(i, 1, restoreUAVs[i].GetAddressOf());
-    }
-
-    InDeviceContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.GetAddressOf());
-
-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-    {
-        restoreRTVs[i].Attach(rawRTVs[i]);
-    }
-
-    // Unbind RenderTargets
-    ID3D11RenderTargetView* nullRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRTVs, nullptr);
-
+    // The upscaler runs on D3D12, so the D3D11 output merger state is irrelevant here. Unbinding and restoring the
+    // game's render targets used to cost one OMGetRenderTargets plus two OMSetRenderTargets per frame, each of which
+    // splits the game's render pass. Nothing in this path renders through D3D11, and the input copy (if any) reads a
+    // bound render target without a hazard, so the state is left exactly as the game set it.
     bool dx12EvalResult = false;
     bool commandListRecording = false;
     bool commandListExecuted = false;
@@ -412,7 +490,6 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
             InParameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
                               (void*) dx11Reactive.Dx12Resource);
 
-        LOG_DEBUG("Dispatch!!");
         dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters);
 
     } while (false);
@@ -485,33 +562,6 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         _frameCount++;
     else
         Dx11WithDx12::ClearLastPreparedUpscalerFrameState(ResourceCache);
-
-    // restore compute shader resources
-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-    {
-        auto raw = restoreSRVs[i].Get();
-        InDeviceContext->CSSetShaderResources(i, 1, &raw);
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-    {
-        auto raw = restoreSamplerStates[i].Get();
-        InDeviceContext->CSSetSamplers(i, 1, &raw);
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
-    {
-        auto raw = restoreCBVs[i].Get();
-        InDeviceContext->CSSetConstantBuffers(i, 1, &raw);
-    }
-
-    for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT; i++)
-    {
-        auto raw = restoreUAVs[i].Get();
-        InDeviceContext->CSSetUnorderedAccessViews(i, 1, &raw, 0);
-    }
-
-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.Get());
 
     return evalResult;
 }

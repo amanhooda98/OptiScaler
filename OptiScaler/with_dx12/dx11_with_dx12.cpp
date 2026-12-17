@@ -3,6 +3,10 @@
 #include "dx11_with_dx12.h"
 #include "with_dx12.h"
 
+#include <atomic>
+#include <mutex>
+#include <set>
+
 #include <State.h>
 #include <Util.h>
 
@@ -40,6 +44,130 @@ Dx11WithDx12::D3D11_TEXTURE2D_DESC_C CaptureDesc(const D3D11_TEXTURE2D_DESC& des
     ASSIGN_DESC(result, desc);
     return result;
 }
+
+// Interop copy telemetry, incremented from the texture preparation paths and drained once per second by the
+// allocator telemetry in IFeature_Dx11wDx12::AcquireCommandFrame.
+namespace
+{
+std::atomic<uint64_t> interopInputCopies { 0 };
+std::atomic<uint64_t> interopInputDirectShares { 0 };
+std::atomic<uint64_t> interopOutputCopies { 0 };
+std::atomic<uint64_t> interopOutputDirectShares { 0 };
+} // namespace
+
+Dx11WithDx12::InteropCopyStats Dx11WithDx12::ConsumeInteropCopyStats()
+{
+    InteropCopyStats stats = {};
+    stats.InputCopies = interopInputCopies.exchange(0, std::memory_order_relaxed);
+    stats.InputDirectShares = interopInputDirectShares.exchange(0, std::memory_order_relaxed);
+    stats.OutputCopies = interopOutputCopies.exchange(0, std::memory_order_relaxed);
+    stats.OutputDirectShares = interopOutputDirectShares.exchange(0, std::memory_order_relaxed);
+    return stats;
+}
+
+namespace
+{
+// Counts an input resource once per frame, whether it was copied or read in place through its shared handle
+void CountInputInterop(Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C& resource, UINT64 frameId, bool copied)
+{
+    if (frameId != 0)
+    {
+        if (resource.LastCountedFrame == frameId)
+            return;
+
+        resource.LastCountedFrame = frameId;
+    }
+
+    if (copied)
+        interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+    else
+        interopInputDirectShares.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+namespace
+{
+struct NTSharedTextureKey
+{
+    UINT Width = 0;
+    UINT Height = 0;
+    UINT MipLevels = 0;
+    UINT ArraySize = 0;
+    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+    UINT BindFlags = 0;
+    D3D11_USAGE Usage = D3D11_USAGE_DEFAULT;
+    UINT CPUAccessFlags = 0;
+    UINT MiscFlags = 0;
+    UINT SampleCount = 1;
+    UINT SampleQuality = 0;
+
+    bool operator<(const NTSharedTextureKey& other) const
+    {
+        if (Width != other.Width)
+            return Width < other.Width;
+        if (Height != other.Height)
+            return Height < other.Height;
+        if (MipLevels != other.MipLevels)
+            return MipLevels < other.MipLevels;
+        if (ArraySize != other.ArraySize)
+            return ArraySize < other.ArraySize;
+        if (Format != other.Format)
+            return Format < other.Format;
+        if (BindFlags != other.BindFlags)
+            return BindFlags < other.BindFlags;
+        if (Usage != other.Usage)
+            return Usage < other.Usage;
+        if (CPUAccessFlags != other.CPUAccessFlags)
+            return CPUAccessFlags < other.CPUAccessFlags;
+        if (MiscFlags != other.MiscFlags)
+            return MiscFlags < other.MiscFlags;
+        if (SampleCount != other.SampleCount)
+            return SampleCount < other.SampleCount;
+        return SampleQuality < other.SampleQuality;
+    }
+};
+
+NTSharedTextureKey NTKeyFromDesc(const D3D11_TEXTURE2D_DESC& desc)
+{
+    NTSharedTextureKey key;
+    key.Width = desc.Width;
+    key.Height = desc.Height;
+    key.MipLevels = desc.MipLevels;
+    key.ArraySize = desc.ArraySize;
+    key.Format = desc.Format;
+    key.BindFlags = desc.BindFlags;
+    key.Usage = desc.Usage;
+    key.CPUAccessFlags = desc.CPUAccessFlags;
+    key.MiscFlags = desc.MiscFlags;
+    key.SampleCount = desc.SampleDesc.Count;
+    key.SampleQuality = desc.SampleDesc.Quality;
+    return key;
+}
+
+std::set<NTSharedTextureKey>& FailedNTSharedKeys()
+{
+    static std::set<NTSharedTextureKey> keys;
+    return keys;
+}
+
+std::mutex& FailedNTSharedMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+bool NTSharedAttemptPreviouslyFailed(const D3D11_TEXTURE2D_DESC& desc)
+{
+    std::lock_guard<std::mutex> lock(FailedNTSharedMutex());
+    return FailedNTSharedKeys().find(NTKeyFromDesc(desc)) != FailedNTSharedKeys().end();
+}
+
+void MarkNTSharedAttemptFailed(const D3D11_TEXTURE2D_DESC& desc)
+{
+    std::lock_guard<std::mutex> lock(FailedNTSharedMutex());
+    FailedNTSharedKeys().insert(NTKeyFromDesc(desc));
+}
+} // namespace
 
 // Frame ids are shared by all caches and never reset, so a stale id can't match a newer frame
 UINT64 Dx11WithDx12::NextUpscalerFrameId() { return ++UpscalerLocalFrameId; }
@@ -267,9 +395,11 @@ bool Dx11WithDx12::SyncDx12ToDx11()
 
     if (UseCpuWaitForDx12())
     {
-        // Upscaler work is short, polling avoids the event wake up latency under Wine
+        // Upscaler work is short, polling avoids the event wake up latency under Wine.
+        // Keep the busy spin short to avoid burning a rendering-thread core when the GPU
+        // still has more than a sub-millisecond of work left.
         const auto spinStart = Util::MillisecondsNow();
-        while (Util::MillisecondsNow() - spinStart < 2.0)
+        while (Util::MillisecondsNow() - spinStart < 0.25)
         {
             if (Dx12FenceTextureCopy->GetCompletedValue() >= fenceValue)
                 return true;
@@ -440,7 +570,6 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
 
     const bool sourceHasLegacyShared = (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) != 0;
     const bool sourceHasNTShared = (sourceDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
-
     if (!sourceHasLegacyShared && !sourceHasNTShared && !InDontUseNTShared)
     {
         D3D11_TEXTURE2D_DESC sharedDesc = sourceDesc;
@@ -455,6 +584,13 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
                                           OutResource->LastPreparedDepth == InDepth &&
                                           (OutResource->Desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
 
+        if (NTSharedAttemptPreviouslyFailed(sharedDesc))
+        {
+            ReleaseSharedResource(OutResource);
+            originalTexture->Release();
+            return CopyTextureFrom11To12(InResource, OutResource, InCopy, InDepth, true);
+        }
+
         if (!sharedTextureMatches)
         {
             ReleaseSharedResource(OutResource);
@@ -464,9 +600,10 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
 
             if (result != S_OK || OutResource->SharedTexture == nullptr)
             {
-                LOG_ERROR("CreateTexture2D error: {0:x}", result);
+                MarkNTSharedAttemptFailed(sharedDesc);
+                ReleaseSharedResource(OutResource);
                 originalTexture->Release();
-                return false;
+                return CopyTextureFrom11To12(InResource, OutResource, InCopy, InDepth, true);
             }
 
             OutResource->OwnsSharedTexture = true;
@@ -477,9 +614,10 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
 
             if (result != S_OK || resource == nullptr)
             {
-                LOG_ERROR("QueryInterface(resource) error: {0:x}", result);
+                MarkNTSharedAttemptFailed(sharedDesc);
+                ReleaseSharedResource(OutResource);
                 originalTexture->Release();
-                return false;
+                return CopyTextureFrom11To12(InResource, OutResource, InCopy, InDepth, true);
             }
 
             DWORD access = DXGI_SHARED_RESOURCE_READ;
@@ -492,16 +630,20 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
 
             if (result != S_OK || OutResource->Dx11Handle == NULL)
             {
-                LOG_ERROR("CreateSharedHandle error: {0:x}", result);
+                MarkNTSharedAttemptFailed(sharedDesc);
+                ReleaseSharedResource(OutResource);
                 originalTexture->Release();
-                return false;
+                return CopyTextureFrom11To12(InResource, OutResource, InCopy, InDepth, true);
             }
         }
 
         if (InCopy && OutResource->SharedTexture != nullptr)
+        {
             Dx11DeviceContext->CopyResource(OutResource->SharedTexture, InResource);
+            interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    else if (!sourceHasLegacyShared && InDontUseNTShared)
+    else if (!sourceHasLegacyShared && !sourceHasNTShared && InDontUseNTShared)
     {
         if (InDepth &&
             (sourceDesc.Format == DXGI_FORMAT_R24G8_TYPELESS || sourceDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS))
@@ -623,7 +765,10 @@ bool Dx11WithDx12::CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTU
             }
 
             if (InCopy && OutResource->SharedTexture != nullptr)
+            {
                 Dx11DeviceContext->CopyResource(OutResource->SharedTexture, InResource);
+                interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     else
@@ -693,6 +838,44 @@ bool Dx11WithDx12::PrepareTextureFrom11To12(const std::string& name, ID3D12Devic
     if (resource == nullptr || shared == nullptr || dx12Device == nullptr)
         return false;
 
+    // Fast path for resources that have already been resolved through this cache entry. Reusing the original COM
+    // identity avoids one QueryInterface, one GetDesc, and one Release per texture on every frame. This is
+    // intentionally limited to entries whose opened D3D12 resource matches the shared handle, so behavior remains
+    // identical when state changes.
+    const bool stableSource =
+        shared->SourceTexture != nullptr && reinterpret_cast<ID3D11Resource*>(shared->SourceTexture) == resource;
+    const bool sourceUsageMatches = shared->LastPreparedCopy == copy && shared->LastPreparedDepth == depth;
+    const bool stableHasOpenDx12Resource = shared->Dx12Resource != nullptr && shared->Dx12Handle == shared->Dx11Handle;
+    if (stableSource && sourceUsageMatches && shared->OpenedDx12Device == dx12Device && stableHasOpenDx12Resource &&
+        (!shared->OwnsSharedTexture || shared->SharedTexture != nullptr))
+    {
+        // Avoid repeating the ownership copy when the same cache entry is prepared twice in one frame.
+        // The source/D3D12 handle is still refreshed by the immutable-state guard above, but the
+        // per-frame upload stays idempotent when the producer has not changed its source.
+        if (shared->OwnsSharedTexture && copy && shared->LastPreparedFrame != frameId)
+        {
+            if (depth && shared->DepthTransfer != nullptr && shared->DepthTransfer->Buffer() != nullptr)
+            {
+                if (!shared->DepthTransfer->Dispatch(Dx11Device, Dx11DeviceContext, shared->SourceTexture,
+                                                     shared->DepthTransfer->Buffer()))
+                {
+                    LOG_ERROR("{} persistent depth transfer dispatch failed", name);
+                    return false;
+                }
+
+                interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (shared->SharedTexture != nullptr)
+            {
+                Dx11DeviceContext->CopyResource(shared->SharedTexture, resource);
+                interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        shared->LastPreparedFrame = frameId;
+        return true;
+    }
+
     ID3D11Texture2D* texture = nullptr;
     auto result = resource->QueryInterface(IID_PPV_ARGS(&texture));
     if (result != S_OK || texture == nullptr)
@@ -713,6 +896,36 @@ bool Dx11WithDx12::PrepareTextureFrom11To12(const std::string& name, ID3D12Devic
     const bool hasOpenDx12Resource = shared->Dx12Resource != nullptr && shared->Dx12Handle == shared->Dx11Handle;
 
     texture->Release();
+
+    // Many game resources are reused across frames.  The D3D11 handle opened in D3D12 is
+    // immutable for the lifetime of matching source/descriptor state, so reuse it directly
+    // and only perform the required per-frame ownership copies/conversions.
+    if (shared->SourceTexture == resource && sameUsage && sameDx12Device && hasOpenDx12Resource &&
+        (!shared->OwnsSharedTexture || shared->SharedTexture != nullptr))
+    {
+        if (shared->OwnsSharedTexture && copy && shared->LastPreparedFrame != frameId)
+        {
+            if (depth && shared->DepthTransfer != nullptr && shared->DepthTransfer->Buffer() != nullptr)
+            {
+                if (!shared->DepthTransfer->Dispatch(Dx11Device, Dx11DeviceContext, shared->SourceTexture,
+                                                     shared->DepthTransfer->Buffer()))
+                {
+                    LOG_ERROR("{} persistent depth transfer dispatch failed", name);
+                    return false;
+                }
+
+                interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (shared->SharedTexture != nullptr)
+            {
+                Dx11DeviceContext->CopyResource(shared->SharedTexture, resource);
+                interopInputCopies.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        shared->LastPreparedFrame = frameId;
+        return true;
+    }
 
     if (sameSource && sameSourceDesc && sameFrame && sameUsage && sameDx12Device && hasOpenDx12Resource)
     {
@@ -845,8 +1058,8 @@ bool GetNgxD3D11Resource(const NVSDK_NGX_Parameter* parameters, const char* para
 
     *outResource = nullptr;
 
-    if (parameters->Get(paramName, outResource) != NVSDK_NGX_Result_Success)
-        parameters->Get(paramName, (void**) outResource);
+    if (parameters->Get(paramName, (void**) outResource) != NVSDK_NGX_Result_Success)
+        return false;
 
     return *outResource != nullptr;
 }
@@ -878,8 +1091,17 @@ bool PrepareCachedResource(const char* name, const NVSDK_NGX_Parameter* paramete
         return !required;
     }
 
-    return Dx11WithDx12::PrepareTextureFrom11To12(name, dx12Device, resource, cacheEntry, copy, depth, dontUseNTShared,
-                                                  frameId);
+    // The copy telemetry is derived from the counter delta across the prepare call: any input copy performed below
+    // (including the depth conversion dispatch) shows up as an increment, everything else was read in place through
+    // the shared handle. Counted once per resource per upscaler frame.
+    const uint64_t copiesBefore = interopInputCopies.load(std::memory_order_relaxed);
+    const bool result = Dx11WithDx12::PrepareTextureFrom11To12(name, dx12Device, resource, cacheEntry, copy, depth,
+                                                               dontUseNTShared, frameId);
+
+    if (result)
+        CountInputInterop(*cacheEntry, frameId, interopInputCopies.load(std::memory_order_relaxed) != copiesBefore);
+
+    return result;
 }
 } // namespace
 
@@ -947,13 +1169,24 @@ Dx11WithDx12::PrepareUpscalerResources(D3D11_UPSCALER_RESOURCE_CACHE_C& cache, c
 
     if (CheckMask(mask, ResourceMask::Output))
     {
-        ID3D11Resource* paramOutput = nullptr;
-        if (GetNgxD3D11Resource(parameters, NVSDK_NGX_Parameter_Output, &paramOutput))
-            cache.ParamOutput[outputIndex] = paramOutput;
-
         missing = false;
-        ok &= PrepareCachedResource("Output", parameters, NVSDK_NGX_Parameter_Output, &cache.Output[outputIndex], false,
-                                    false, true, dontUseNTShared, frameId, Dx12Device, &missing);
+
+        // Resolve the NGX output once: the previous code did a second Get inside PrepareCachedResource for the same
+        // parameter, which is pure overhead on a hot path.
+        ID3D11Resource* paramOutput = nullptr;
+        if (!GetNgxD3D11Resource(parameters, NVSDK_NGX_Parameter_Output, &paramOutput))
+        {
+            missing = true;
+            LOG_ERROR("Output D3D11 resource is missing");
+            ok = false;
+        }
+        else
+        {
+            cache.ParamOutput[outputIndex] = paramOutput;
+            ok &= PrepareTextureFrom11To12("Output", Dx12Device, paramOutput, &cache.Output[outputIndex], false, false,
+                                           dontUseNTShared, frameId);
+        }
+
         result.MissingOutput = missing;
     }
 
@@ -1008,13 +1241,23 @@ bool Dx11WithDx12::CopyUpscalerOutputToDx11(D3D11_UPSCALER_RESOURCE_CACHE_C& cac
         return false;
     }
 
+    // Sync first: FSR may have written straight into the game's already shared output texture, in which case there is
+    // nothing left to blit (and a self-copy would be both wasteful and a hazard).
     if (!SyncDx12ToDx11())
     {
         LOG_ERROR("CopyUpscalerOutputToDx11 sync failed for frame {}", outputIndex);
         return false;
     }
 
-    Dx11DeviceContext->CopyResource(cache.ParamOutput[outputIndex], cache.Output[outputIndex].SharedTexture);
+    if (static_cast<ID3D11Resource*>(cache.Output[outputIndex].SharedTexture) != cache.ParamOutput[outputIndex])
+    {
+        Dx11DeviceContext->CopyResource(cache.ParamOutput[outputIndex], cache.Output[outputIndex].SharedTexture);
+        interopOutputCopies.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        interopOutputDirectShares.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // After a CPU wait the D3D11 queue is idle, submit right away instead of waiting for the next flush
     if (UseCpuWaitForDx12())

@@ -261,6 +261,11 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
 
+    // Run the menu logic frame first: it consumes shortcut input and only starts an ImGui frame when the overlay
+    // actually needs one. Everything below is GPU work for a frame nobody is going to see, so bail out early.
+    if (!MenuOverlayBase::RenderMenu())
+        return;
+
     if (io.BackendRendererUserData == nullptr)
     {
         if (pSwapChain->GetDevice(IID_PPV_ARGS(&g_pd3dDevice)) == S_OK)
@@ -279,8 +284,8 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
 
         if (ImGui::GetCurrentContext() && g_pd3dRenderTarget)
         {
+            // ImGui_ImplWin32_NewFrame already ran inside the menu frame
             ImGui_ImplDX11_NewFrame();
-            ImGui_ImplWin32_NewFrame();
 
             ID3D11Texture2D* backBuffer = nullptr;
             pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
@@ -300,16 +305,13 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
             else
                 MenuCommon::SetBackgroundBlur(ImTextureID_Invalid);
 
-            if (MenuOverlayBase::RenderMenu())
-            {
-                ImGui::Render();
+            ImGui::Render();
 
-                if (blurReady && MenuCommon::BackgroundBlurUsed())
-                    g_menuBlurDx11->Dispatch(g_pd3dDeviceContext, backBuffer);
+            if (blurReady && MenuCommon::BackgroundBlurUsed())
+                g_menuBlurDx11->Dispatch(g_pd3dDeviceContext, backBuffer);
 
-                g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pd3dRenderTarget, NULL);
-                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-            }
+            g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pd3dRenderTarget, NULL);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
             if (backBuffer != nullptr)
                 backBuffer->Release();
@@ -667,34 +669,37 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         return;
     }
 
-    LOG_DEBUG("");
-
     ID3D12CommandQueue* cq = nullptr;
     ID3D11Device* device = nullptr;
     ID3D12Device* device12 = nullptr;
 
     // try to obtain directx objects and find the path
-    if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+    // Only needed until the overlay is initialised: while initialised, a replacement device is ignored anyway (the
+    // init block below never runs again), so this was two QueryInterface + three Release calls per frame for nothing.
+    if (!_isInited)
     {
-        if (!_dx11Device)
-            LOG_DEBUG("D3D11Device captured");
+        if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+        {
+            if (!_dx11Device)
+                LOG_DEBUG("D3D11Device captured");
 
-        _dx11Device = true;
-    }
-    else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
-    {
-        if (!_dx12Device)
-            LOG_DEBUG("D3D12CommandQueue captured");
-
-        if (!CheckForRealObject(__FUNCTION__, pDevice, &currentSCCommandQueue))
-            currentSCCommandQueue = pDevice;
-
-        if (((ID3D12CommandQueue*) currentSCCommandQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
+            _dx11Device = true;
+        }
+        else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
         {
             if (!_dx12Device)
-                LOG_DEBUG("D3D12Device captured");
+                LOG_DEBUG("D3D12CommandQueue captured");
 
-            _dx12Device = true;
+            if (!CheckForRealObject(__FUNCTION__, pDevice, &currentSCCommandQueue))
+                currentSCCommandQueue = pDevice;
+
+            if (((ID3D12CommandQueue*) currentSCCommandQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
+            {
+                if (!_dx12Device)
+                    LOG_DEBUG("D3D12Device captured");
+
+                _dx12Device = true;
+            }
         }
     }
 

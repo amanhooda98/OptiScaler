@@ -599,7 +599,17 @@ class Config
 
     // dx11wdx12
     CustomOptional<bool> Dx11DelayedInit { false };
-    CustomOptional<bool, SoftDefault> DontUseNTShared { true };
+    // Prefer NT handles: they let typeless depth be shared as-is instead of running a full-resolution depth
+    // conversion compute pass every frame. CopyTextureFrom11To12 falls back to a legacy handle if NT sharing fails.
+    CustomOptional<bool, SoftDefault> DontUseNTShared { false };
+    // Create the game's upscaler input textures (colour, motion vectors, depth) as shareable, so the Dx12 side can
+    // open the game's own allocation. That removes the full-resolution D3D11 -> shared texture copy that
+    // Dx11WithDx12 otherwise runs for every input on every frame.
+    CustomOptional<bool, SoftDefault> ShareGameTextures { true };
+    // Restrict that tagging to buffers that match the upscaler's own render or display size. Without it every
+    // DEFAULT, single-sample, single-mip texture of 256x256 or more in a common format gets a shared allocation,
+    // which costs memory, can change how the driver lays the texture out, and slows creation during level loads.
+    CustomOptional<bool, SoftDefault> LimitSharedTexturesToUpscalerSize { false };
 
     // vulkanwdx12
     CustomOptional<bool> VulkanUseCopyForInputs { false };
