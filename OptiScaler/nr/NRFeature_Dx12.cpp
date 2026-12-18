@@ -160,8 +160,12 @@ void ShutdownLocked()
     g.initProject = nullptr;
     g.initExt = nullptr;
     g.shutdown = nullptr;
-    g.getCap = g.destroyParams = g.allocParams = nullptr;
-    g.createFeature = g.evaluateFeature = g.releaseFeature = nullptr;
+    g.getCap = nullptr;
+    g.destroyParams = nullptr;
+    g.allocParams = nullptr;
+    g.createFeature = nullptr;
+    g.evaluateFeature = nullptr;
+    g.releaseFeature = nullptr;
     g.status = Status::NotInitialized;
     g.statusText = "NR not initialized";
 }
