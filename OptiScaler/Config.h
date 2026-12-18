@@ -799,6 +799,12 @@ class Config
     CustomOptional<bool, SoftDefault> EnableFsr3Inputs { true };
     CustomOptional<bool, SoftDefault> EnableFfxInputs { true };
 
+    // Neural Rendering (DLSS 5 NR, Pascal compat)
+    CustomOptional<bool> NrEnabled { false };
+    CustomOptional<float> NrIntensity { 1.0f };
+    CustomOptional<std::wstring> NrDllPath;
+    CustomOptional<std::wstring> NrPackPath;
+
     // Framerate
     CustomOptional<float> FramerateLimit { 0.0f };
 

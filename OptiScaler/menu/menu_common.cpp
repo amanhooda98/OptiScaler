@@ -44,6 +44,7 @@
 #include <proxies/NVNGX_Proxy.h>
 #include <helixsr/HelixSR.h> // HelixSR Scaler
 #include <hooks/Amdxc64_Hooks.h>
+#include <nr/NRFeature_Dx12.h>
 #include <low_latency/input/input_common.h>
 #include <plugins/PluginApi.h>
 #include <hooks/Vulkan_Hooks.h>
@@ -4074,6 +4075,29 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                     // The driver reads the variable on context creation
                     state.newBackend = currentBackend;
                     MARK_ALL_BACKENDS_CHANGED();
+                }
+            }
+
+            if (majorFsrVersion > 3)
+            {
+                ImGui::Spacing();
+                bool nrEnabled = config->NrEnabled.value_or_default();
+                if (ImGui::Checkbox("Neural Rendering (Pascal experimental)", &nrEnabled))
+                {
+                    config->NrEnabled = nrEnabled;
+                    if (!nrEnabled)
+                        OptiNR::Shutdown();
+                }
+                ShowTooltip("DLSS 5 Neural Rendering post-pass via Pascal compatibility pack.\\nRequires "
+                            "nvngx_dlssnr.dll + nvngx_dlssnr_310.9.16_pascal_v1.trpk in HelixSR-NR folder and NVIDIA "
+                            "driver 582.78+ (R580).\\nExperimental: GTX 10 / sm_61 only.");
+                if (nrEnabled)
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("status: %s", OptiNR::GetStatusText().c_str());
+                    float nrIntensity = config->NrIntensity.value_or_default();
+                    if (ImGui::SliderFloat("NR Intensity", &nrIntensity, 0.0f, 2.0f, "%.2f"))
+                        config->NrIntensity = nrIntensity;
                 }
             }
         }

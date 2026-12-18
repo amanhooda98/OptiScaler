@@ -278,6 +278,14 @@ bool Config::Reload(std::filesystem::path iniPath)
 
         // Framerate
         {
+            // Neural Rendering (DLSS 5 NR, Pascal compat)
+            NrEnabled.set_from_config(readBool("NeuralRendering", "Enabled"));
+            NrIntensity.set_from_config(readFloat("NeuralRendering", "Intensity"));
+            if (auto v = readWString("NeuralRendering", "DllPath"); v.has_value())
+                NrDllPath = v.value();
+            if (auto v = readWString("NeuralRendering", "PackPath"); v.has_value())
+                NrPackPath = v.value();
+
             FramerateLimit.set_from_config(readFloat("Framerate", "FramerateLimit"));
         }
 
@@ -1586,6 +1594,13 @@ bool Config::SaveIni()
 
     // Framerate
     {
+        ini.SetValue("NeuralRendering", "Enabled", GetBoolValue(Instance()->NrEnabled.value_for_config()).c_str());
+        ini.SetValue("NeuralRendering", "Intensity", GetFloatValue(Instance()->NrIntensity.value_for_config()).c_str());
+        if (Instance()->NrDllPath.has_value())
+            ini.SetValue("NeuralRendering", "DllPath", wstring_to_string(Instance()->NrDllPath.value()).c_str());
+        if (Instance()->NrPackPath.has_value())
+            ini.SetValue("NeuralRendering", "PackPath", wstring_to_string(Instance()->NrPackPath.value()).c_str());
+
         ini.SetValue("Framerate", "FramerateLimit",
                      GetFloatValue(Instance()->FramerateLimit.value_for_config()).c_str());
     }

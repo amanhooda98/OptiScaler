@@ -8,6 +8,9 @@
 #include <misc/DeferredRelease.h>
 #include "MathUtils.h"
 
+#include <nr/NRFeature_Dx12.h>
+#include <State.h>
+
 using namespace OptiMath;
 
 NVSDK_NGX_Parameter* FFXFeatureDx12::SetParameters(NVSDK_NGX_Parameter* InParameters)
@@ -557,6 +560,28 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
         }
 
         return false;
+    }
+
+    // Pascal DLSS 5 NR post-pass (experimental, GTX 10/driver 582.78). Runs on same D3D12 cmd list after FSR.
+    if (Config::Instance()->NrEnabled.value_or_default())
+    {
+        OptiNR::EvalInput nr {};
+        nr.commandList = InCommandList;
+        nr.color = paramColor;
+        nr.motionVectors = paramVelocity;
+        nr.depth = paramDepth;
+        nr.output = paramOutput;
+        nr.backbuffer = paramOutput;
+        nr.renderWidth = params.renderSize.width;
+        nr.renderHeight = params.renderSize.height;
+        nr.displayWidth = params.upscaleSize.width;
+        nr.displayHeight = params.upscaleSize.height;
+        nr.mvScaleX = params.motionVectorScale.x;
+        nr.mvScaleY = params.motionVectorScale.y;
+        nr.reset = params.reset;
+        nr.depthInverted = false;
+        if (OptiNR::EnsureInitialized(Device, nr))
+            OptiNR::Evaluate(nr);
     }
 
     // restore resource states
